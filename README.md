@@ -51,7 +51,7 @@ OSFaceLab 是操作系统课程综合实验的 Android 应用，在设备端使�
 | `FACE_BINDER` | 验证 UI 与服务 PID、跨进程推理、断连和主动重连 |
 | `FACE_IO` | 记录抽样帧的相机回调、入队、工作线程启动、结果就绪和 UI 回写。双进程模式另记录 IPC 及服务侧起止时间 |
 | `FACE_PERF` | 用 `mode` 区分单、双进程。`latencyMs` 为该分析帧从回调到结果就绪的耗时 |
-| `SCRFD_CONFIG` | 线程对照实验的临时配置日志，记录 `pid` 和 `intraOpThreads`。当前远端源码未包含这项临时埋点。复现实验时在 `ScrfdDetector.kt` 创建会话前设置 `setIntraOpNumThreads(1)` 或 `setIntraOpNumThreads(2)` 并加上此日志，将其 PID 与采样窗口内 `FACE_BINDER` 的 `inferencePid` 配对 |
+| `SCRFD_CONFIG` | 线程对照实验的临时配置日志，记录 `pid` 和 `intraOpThreads`。启动时记录 PID 和 SCRFD 算子内线程数，交付默认值为 1。复现实验时在 `ScrfdDetector.kt` 创建会话前设置 `setIntraOpNumThreads(1)` 或 `setIntraOpNumThreads(2)` 并加上此日志，将其 PID 与采样窗口内 `FACE_BINDER` 的 `inferencePid` 配对 |
 | `OSFaceLab.analyze` | Android Studio Profiler 的 System Trace 中用于定位后台帧分析区段 |
 
 原始实验日志保存在本地工程的 `perf/` 目录，包括单／双进程日志、容量 1／2 限流对照及 SCRFD 算子内线程数对照。对照时固定设备、进程模式（容量或线程数对照时）、抽帧策略、预览方向和入镜条件，每轮采集约 30 秒。性能统计使用 `BEGIN`／`END` 范围内的分析帧，System Trace 用于解释调度与等待。排队时间采用 `(workerNs - queuedNs) / 1,000,000`，单位为毫秒。
