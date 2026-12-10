@@ -22,6 +22,9 @@ internal data class ScrfdResult(
 internal class ScrfdDetector(context: Context) : AutoCloseable {
     private val environment = OrtEnvironment.getEnvironment()
     private val session = OrtSession.SessionOptions().use { options ->
+        val scrfdThreads = 1
+        options.setIntraOpNumThreads(scrfdThreads)
+        android.util.Log.i("SCRFD_CONFIG", "pid=${android.os.Process.myPid()} intraOpThreads=$scrfdThreads")
         val model = context.assets.open("det_500m.onnx").use { it.readBytes() }
         environment.createSession(model, options)
     }
