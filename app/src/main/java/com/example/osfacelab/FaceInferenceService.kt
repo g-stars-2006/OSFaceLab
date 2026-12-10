@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import java.util.Locale
 
@@ -107,6 +108,7 @@ class FaceInferenceService : Service() {
             return synchronized(detectorLock) {
                 check(!destroyed) { "AI 服务已销毁" }
 
+                val pipelineStartNs = SystemClock.elapsedRealtimeNanos()
                 val activeDetector = detector ?: ScrfdDetector(applicationContext).also {
                     detector = it
                 }
@@ -181,6 +183,9 @@ class FaceInferenceService : Service() {
 
                 Bundle().apply {
                     putBoolean("ok", true)
+                    putLong("pipelineStartNs", pipelineStartNs)
+                    putLong("pipelineEndNs", SystemClock.elapsedRealtimeNanos())
+                    putString("inferenceThread", Thread.currentThread().name)
                     putInt("inferencePid", Process.myPid())
                     putInt("width", bitmap.width)
                     putInt("height", bitmap.height)

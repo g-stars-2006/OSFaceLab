@@ -15,7 +15,9 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
 import android.os.RemoteException
+import android.os.Trace
 import android.util.Log
+import android.view.ViewOutlineProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,14 +31,21 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.camera.view.transform.CoordinateTransform
 import androidx.camera.view.transform.ImageProxyTransformFactory
+import androidx.camera.view.transform.OutputTransform
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +61,8 @@ import androidx.core.view.doOnLayout
 import com.example.osfacelab.ui.theme.OSFaceLabTheme
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 
 @androidx.annotation.OptIn(androidx.camera.view.TransformExperimental::class)
@@ -59,6 +70,21 @@ class MainActivity : ComponentActivity() {
     private val frameExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "camera-frame-analysis")
     }
+
+    private val cameraCallbackExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "camera-frame-callback")
+    }
+    private val frameCapacity = 1
+    private val framePermits = Semaphore(frameCapacity)
+    private val frameSubmissionLock = Any()
+    private var framePipelineClosing = false
+    private val droppedFrames = AtomicLong()
+    private val completedFrames = AtomicLong()
+    private val binderCalls = AtomicLong()
+    private val showSystemStatus = mutableStateOf(false)
+    private val serviceStatus = mutableStateOf("未连接")
+    private val frameStatus = mutableStateOf("等待相机帧")
+    private val ioStatus = mutableStateOf("等待分析结果")
 
     private val frameCount = mutableStateOf(0L)
     private var miniFasDetector: MiniFasDetector? = null
@@ -90,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private val registerRequested = AtomicBoolean(false)
     private val recognitionText = mutableStateOf("等待人脸")
     private var receivedFrames = 0L
+    @Volatile
     private var detectionFailed = false
 
     private val sourceTransformFactory = ImageProxyTransformFactory().apply {
@@ -107,7 +134,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var faceServiceBound = false
-    private val useRemoteScrfd = false
+    private val useRemoteScrfd = true
 
     @Volatile
     private var remoteFaceService: IFaceInferenceService? = null
@@ -116,17 +143,32 @@ class MainActivity : ComponentActivity() {
         val faces: List<ScrfdFace>,
         val inferenceMs: Double,
         val live: MiniFasDetector.Result? = null,
-        val recognitionMessage: String? = null
+        val recognitionMessage: String? = null,
+        val remoteTiming: RemoteTiming? = null
+    )
+
+    private data class RemoteTiming(
+        val callStartNs: Long,
+        val callEndNs: Long,
+        val serviceStartNs: Long,
+        val serviceEndNs: Long,
+        val serviceThread: String
     )
     private val faceServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = IFaceInferenceService.Stub.asInterface(binder)
             remoteFaceService = service
+            serviceStatus.value = "已连接，正在读取 PID"
 
             Thread({
                 try {
                     val uiPid = Process.myPid()
                     val servicePid = service.getServicePid()
+                    runOnUiThread {
+                        if (!isDestroyed && remoteFaceService === service) {
+                            serviceStatus.value = "已连接 · PID $servicePid"
+                        }
+                    }
                     Log.i(
                         "FACE_BINDER",
                         "uiPid=$uiPid, servicePid=$servicePid, crossProcess=${uiPid != servicePid}"
@@ -140,6 +182,7 @@ class MainActivity : ComponentActivity() {
 
         override fun onServiceDisconnected(name: ComponentName) {
             remoteFaceService = null
+            serviceStatus.value = "已断开"
             Log.w("FACE_BINDER", "AI 服务连接断开")
         }
     }
@@ -218,12 +261,14 @@ class MainActivity : ComponentActivity() {
             Context.BIND_AUTO_CREATE
         )
         if (!faceServiceBound) {
+            serviceStatus.value = "绑定失败"
             Log.e("FACE_BINDER", "无法绑定 AI 服务，请检查 Manifest")
         }
     }
 
     override fun onStop() {
         remoteFaceService = null
+        serviceStatus.value = "未连接"
         if (faceServiceBound) {
             unbindService(faceServiceConnection)
             faceServiceBound = false
@@ -246,11 +291,28 @@ class MainActivity : ComponentActivity() {
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            clipToOutline = true
         }
 
         setContent {
             OSFaceLabTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    bottomBar = {
+                        Surface {
+                            Button(
+                                onClick = { showSystemStatus.value = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text("系统运行状态")
+                            }
+                        }
+                    }
+                ) { innerPadding ->
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -331,6 +393,29 @@ class MainActivity : ComponentActivity() {
                             Text("ONNX 推理：$timeText ms")
                         }
 
+                        if (showSystemStatus.value) {
+                            AlertDialog(
+                                onDismissRequest = { showSystemStatus.value = false },
+                                title = { Text("系统运行状态") },
+                                text = {
+                                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                                        Text("UI 进程 PID ${Process.myPid()} · ${Thread.currentThread().name}")
+                                        Text(
+                                            if (useRemoteScrfd) "AI 服务：${serviceStatus.value}"
+                                            else "单进程模式"
+                                        )
+                                        Text(frameStatus.value)
+                                        Text(ioStatus.value)
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(onClick = { showSystemStatus.value = false }) {
+                                        Text("关闭")
+                                    }
+                                }
+                            )
+                        }
+
                         Box(Modifier.fillMaxWidth().weight(1f)) {
                             AndroidView(
                                 factory = { previewView },
@@ -404,7 +489,7 @@ class MainActivity : ComponentActivity() {
                     cameraProvider = provider
                     preview = cameraPreview
                     imageAnalysis = analysis
-                    analysis.setAnalyzer(frameExecutor, ::analyze)
+                    analysis.setAnalyzer(cameraCallbackExecutor, ::onCameraFrame)
 
                     val useCases = UseCaseGroup.Builder()
                         .setViewPort(viewPort)
@@ -473,8 +558,10 @@ class MainActivity : ComponentActivity() {
         }
 
         val callStart = SystemClock.elapsedRealtimeNanos()
+        binderCalls.incrementAndGet()
         val reply = service.detectFrame(jpeg, register)
-        val callMs = (SystemClock.elapsedRealtimeNanos() - callStart) / 1_000_000.0
+        val callEnd = SystemClock.elapsedRealtimeNanos()
+        val callMs = elapsedMs(callStart, callEnd)
         val encodeMs = (callStart - encodeStart) / 1_000_000.0
 
         check(reply.getBoolean("ok")) {
@@ -557,163 +644,255 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        return FrameDetection(detectedFaces, modelMs, live, recognitionMessage)
+        val timing = RemoteTiming(
+            callStart, callEnd,
+            reply.getLong("pipelineStartNs"), reply.getLong("pipelineEndNs"),
+            reply.getString("inferenceThread").orEmpty()
+        )
+        return FrameDetection(detectedFaces, modelMs, live, recognitionMessage, timing)
     }
-    private fun analyze(image: ImageProxy) {
+    private fun publishFrameStatus() {
+        runOnUiThread {
+            if (!isDestroyed) {
+                val available = framePermits.availablePermits()
+                frameStatus.value = "许可 $available/$frameCapacity · 在途 ${frameCapacity - available} · " +
+                    "完成 ${completedFrames.get()} · 限流丢弃 ${droppedFrames.get()} · IPC ${binderCalls.get()}"
+            }
+        }
+    }
+
+    private fun onCameraFrame(image: ImageProxy) {
+        val callbackNs = SystemClock.elapsedRealtimeNanos()
+        val count = ++receivedFrames
+        if (count == 1L || count % 10L == 0L) {
+            runOnUiThread {
+                if (!isDestroyed) frameCount.value = count
+            }
+        }
+        if (count % 5L != 0L || detectionFailed) {
+            image.close()
+            return
+        }
+        if (!framePermits.tryAcquire()) {
+            try {
+                image.close()
+            } finally {
+                droppedFrames.incrementAndGet()
+                publishFrameStatus()
+            }
+            return
+        }
+
+        var bitmapToRecycle: Bitmap? = null
+        var submitted = false
         try {
-            val count = ++receivedFrames
-            if (count == 1L || count % 10L == 0L) {
-                runOnUiThread {
-                    if (!isDestroyed) frameCount.value = count
+            val source: OutputTransform
+            val rotation: Int
+            val bitmap: Bitmap
+            try {
+                source = sourceTransformFactory.getOutputTransform(image)
+                rotation = image.imageInfo.rotationDegrees
+                bitmap = image.toBitmap()
+                bitmapToRecycle = bitmap
+            } finally {
+                image.close()
+            }
+
+            synchronized(frameSubmissionLock) {
+                if (framePipelineClosing) return
+                val queuedNs = SystemClock.elapsedRealtimeNanos()
+                frameExecutor.execute {
+                    try {
+                        analyze(bitmap, source, rotation, count, callbackNs, queuedNs)
+                    } finally {
+                        try {
+                            bitmap.recycle()
+                        } finally {
+                            framePermits.release()
+                            publishFrameStatus()
+                        }
+                    }
+                }
+                submitted = true
+            }
+            publishFrameStatus()
+        } catch (error: Exception) {
+            Log.e("FACE_IO", "frame=$count status=capture_error callbackNs=$callbackNs", error)
+        } finally {
+            if (!submitted) {
+                try {
+                    bitmapToRecycle?.recycle()
+                } finally {
+                    framePermits.release()
+                    publishFrameStatus()
                 }
             }
-            if (count % 5L != 0L || detectionFailed) return
-            val perfStartNs = SystemClock.elapsedRealtimeNanos()
-            val source = sourceTransformFactory.getOutputTransform(image)
-            val rotation = image.imageInfo.rotationDegrees
-            val bitmap = image.toBitmap()
+        }
+    }
 
-            val result = try {
-                val upright = if (rotation == 0) {
-                    bitmap
-                } else {
-                    val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                    Bitmap.createBitmap(
-                        bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
-                    )
-                }
+    private fun elapsedMs(startNs: Long, endNs: Long): Double =
+        (endNs - startNs) / 1_000_000.0
 
+    private fun analyze(
+        bitmap: Bitmap,
+        source: OutputTransform,
+        rotation: Int,
+        count: Long,
+        callbackNs: Long,
+        queuedNs: Long
+    ) {
+        if (detectionFailed) return
+        val workerNs = SystemClock.elapsedRealtimeNanos()
+        val workerThread = Thread.currentThread().name
+        var upright = bitmap
+        Trace.beginSection("OSFaceLab.analyze")
+        try {
+            if (rotation != 0) {
+                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                upright = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            }
+            val modelStartNs = SystemClock.elapsedRealtimeNanos()
+
+            val register = registerRequested.getAndSet(false)
+
+            val detection = if (useRemoteScrfd) {
                 try {
-                    val register = registerRequested.getAndSet(false)
-
-                    val detection = if (useRemoteScrfd) {
-                        try {
-                            val service = checkNotNull(remoteFaceService) {
-                                "AI 服务尚未连接"
-                            }
-                            detectRemoteFrame(
-                                upright,
-                                service,
-                                frameNumber = count,
-                                register = register
-                            )
-                        } catch (error: Exception) {
-                            consecutiveLiveResults = 0
-                            registerRequested.set(false)
-
-                            if (count % 30L == 0L) {
-                                Log.w("FACE_BINDER", "SCRFD_LIVE 本帧远程检测失败", error)
-                            }
-
-                            runOnUiThread {
-                                if (!isDestroyed) {
-                                    faces.value = emptyList()
-                                    liveResult.value = null
-                                    inferenceMs.value = null
-                                    recognitionText.value = "远程检测暂不可用，请稍候"
-                                }
-                            }
-                            return
-                        }
-                    } else {
-                        val activeDetector = detector ?: ScrfdDetector(applicationContext)
-                            .also { detector = it }
-                        val local = activeDetector.detect(upright)
-                        FrameDetection(local.faces, local.inferenceMs)
+                    val service = checkNotNull(remoteFaceService) {
+                        "AI 服务尚未连接"
                     }
-
-                    val live = if (useRemoteScrfd) {
-                        detection.live
-                    } else {
-                        try {
-                            detection.faces.singleOrNull()?.let { face ->
-                                val activeMiniFas = miniFasDetector
-                                    ?: MiniFasDetector(applicationContext).also {
-                                        miniFasDetector = it
-                                    }
-
-                                activeMiniFas.detect(upright, android.graphics.RectF(face.box))
-                            }
-                        } catch (error: Exception) {
-                            Log.e("MINIFAS_LIVE", "实时活体推理失败", error)
-                            null
-                        }
-                    }
-
-                    Log.i("MINIFAS_LIVE", "faces=${detection.faces.size}, live=$live")
-                    updateLiveResult(live)
-
-                    val currentFramePassed = detection.faces.size == 1 &&
-                            live != null &&
-                            live.category == 1 &&
-                            live.liveScore >= 0.80
-
-                    consecutiveLiveResults = if (currentFramePassed) {
-                        (consecutiveLiveResults + 1).coerceAtMost(3)
-                    } else {
-                        0
-                    }
-
-                                        val message = when {
-                        useRemoteScrfd ->
-                            detection.recognitionMessage ?: "等待远程匹配结果"
-
-                        consecutiveLiveResults < 3 && register ->
-                            "本次未注册，请正对前摄，等待活体通过后重试"
-
-                        consecutiveLiveResults < 3 ->
-                            "等待活体通过（$consecutiveLiveResults/3）"
-
-                        else -> try {
-                            val active = recognizer ?: EdgeFaceRecognizer(applicationContext)
-                                .also { recognizer = it }
-                            active.analyze(upright, detection.faces, register)
-                        } catch (error: Exception) {
-                            Log.e("OSFaceLab", "实时身份识别失败", error)
-                            "识别失败，请查看 Logcat"
-                        }
-                    }
-                    val elapsedMs = (SystemClock.elapsedRealtimeNanos() - perfStartNs) / 1_000_000.0
-                    val perfMode = if (useRemoteScrfd) "remote" else "local"
-
-                    Log.i(
-                        "FACE_PERF",
-                        "mode=$perfMode frame=$count latencyMs=$elapsedMs"
+                    detectRemoteFrame(
+                        upright,
+                        service,
+                        frameNumber = count,
+                        register = register
                     )
+                } catch (error: Exception) {
+                    consecutiveLiveResults = 0
+                    registerRequested.set(false)
+
+                    if (count % 30L == 0L) {
+                        Log.w("FACE_BINDER", "SCRFD_LIVE 本帧远程检测失败", error)
+                        Log.w("FACE_IO", "frame=$count status=binder_error callbackNs=$callbackNs workerNs=$workerNs")
+                    }
+
                     runOnUiThread {
                         if (!isDestroyed) {
-                            recognitionText.value = message
+                            faces.value = emptyList()
+                            liveResult.value = null
+                            inferenceMs.value = null
+                            recognitionText.value = "远程检测暂不可用，请稍候"
                         }
                     }
-
-                    detection
-                } finally {
-                    if (upright !== bitmap) upright.recycle()
+                    return
                 }
-            } finally {
-                bitmap.recycle()
+            } else {
+                val activeDetector = detector ?: ScrfdDetector(applicationContext)
+                    .also { detector = it }
+                val local = activeDetector.detect(upright)
+                FrameDetection(local.faces, local.inferenceMs)
             }
+
+            val live = if (useRemoteScrfd) {
+                detection.live
+            } else {
+                try {
+                    detection.faces.singleOrNull()?.let { face ->
+                        val activeMiniFas = miniFasDetector
+                            ?: MiniFasDetector(applicationContext).also {
+                                miniFasDetector = it
+                            }
+
+                        activeMiniFas.detect(upright, android.graphics.RectF(face.box))
+                    }
+                } catch (error: Exception) {
+                    Log.e("MINIFAS_LIVE", "实时活体推理失败", error)
+                    null
+                }
+            }
+
+            Log.i("MINIFAS_LIVE", "faces=${detection.faces.size}, live=$live")
+            updateLiveResult(live)
+
+            val currentFramePassed = detection.faces.size == 1 &&
+                    live != null &&
+                    live.category == 1 &&
+                    live.liveScore >= 0.80
+
+            consecutiveLiveResults = if (currentFramePassed) {
+                (consecutiveLiveResults + 1).coerceAtMost(3)
+            } else {
+                0
+            }
+
+            val message = when {
+                useRemoteScrfd ->
+                    detection.recognitionMessage ?: "等待远程匹配结果"
+
+                consecutiveLiveResults < 3 && register ->
+                    "本次未注册，请正对前摄，等待活体通过后重试"
+
+                consecutiveLiveResults < 3 ->
+                    "等待活体通过（$consecutiveLiveResults/3）"
+
+                else -> try {
+                    val active = recognizer ?: EdgeFaceRecognizer(applicationContext)
+                        .also { recognizer = it }
+                    active.analyze(upright, detection.faces, register)
+                } catch (error: Exception) {
+                    Log.e("OSFaceLab", "实时身份识别失败", error)
+                    "识别失败，请查看 Logcat"
+                }
+            }
+            val readyNs = SystemClock.elapsedRealtimeNanos()
+            val completed = completedFrames.incrementAndGet()
+            val mode = if (useRemoteScrfd) "remote" else "local"
+            Log.i("FACE_PERF", "mode=$mode frame=$count latencyMs=${elapsedMs(callbackNs, readyNs)}")
 
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
 
-                inferenceMs.value = result.inferenceMs
+                recognitionText.value = message
+                inferenceMs.value = detection.inferenceMs
                 val target = previewView.outputTransform
-                if (target == null || result.faces.isEmpty()) {
+                if (target == null || detection.faces.isEmpty()) {
                     faces.value = emptyList()
-                    return@runOnUiThread
+                } else {
+                    val transform = CoordinateTransform(source, target)
+                    detection.faces.forEach { face ->
+                        transform.mapRect(face.box)
+                        transform.mapPoints(face.points)
+                    }
+                    faces.value = detection.faces
                 }
 
-                val transform = CoordinateTransform(source, target)
-                result.faces.forEach { face ->
-                    transform.mapRect(face.box)
-                    transform.mapPoints(face.points)
+                val uiNs = SystemClock.elapsedRealtimeNanos()
+                val remote = detection.remoteTiming
+                val ipcMs = remote?.let { elapsedMs(it.callStartNs, it.callEndNs) }
+                val inferenceThread = remote?.serviceThread ?: workerThread
+                if (showSystemStatus.value) {
+                    ioStatus.value = String.format(
+                        Locale.US, "排队 %.1f ms · SCRFD %.1f ms · UI %.1f ms",
+                        elapsedMs(queuedNs, workerNs), detection.inferenceMs, elapsedMs(readyNs, uiNs)
+                    ) + (ipcMs?.let { String.format(Locale.US, " · IPC %.1f ms", it) } ?: "") +
+                        "\n推理线程 $inferenceThread"
                 }
-                faces.value = result.faces
+
+                if (completed == 1L || completed % 6L == 0L) {
+                    Log.i(
+                        "FACE_IO",
+                        "mode=$mode frame=$count status=ok callbackNs=$callbackNs queuedNs=$queuedNs " +
+                            "workerNs=$workerNs modelStartNs=$modelStartNs readyNs=$readyNs uiNs=$uiNs " +
+                            "worker=$workerThread inferenceThread=$inferenceThread ui=${Thread.currentThread().name}" +
+                            (remote?.let {
+                                " ipcSendNs=${it.callStartNs} ipcReturnNs=${it.callEndNs}" +
+                                    " serviceStartNs=${it.serviceStartNs} serviceEndNs=${it.serviceEndNs}"
+                            } ?: "")
+                    )
+                }
             }
         } catch (error: Exception) {
             detectionFailed = true
-            Log.e("OSFaceLab", "实时人脸检测失败", error)
+            Log.e("FACE_IO", "frame=$count status=analysis_error workerNs=$workerNs", error)
             runOnUiThread {
                 if (!isDestroyed) {
                     faces.value = emptyList()
@@ -722,12 +901,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } finally {
-            image.close()
+            try {
+                if (upright !== bitmap) upright.recycle()
+            } finally {
+                Trace.endSection()
+            }
         }
     }
 
     override fun onDestroy() {
+        synchronized(frameSubmissionLock) {
+            framePipelineClosing = true
+        }
         imageAnalysis?.clearAnalyzer()
+        cameraCallbackExecutor.shutdown()
         val cameraPreview = preview
         val analysis = imageAnalysis
         if (cameraPreview != null && analysis != null) {
