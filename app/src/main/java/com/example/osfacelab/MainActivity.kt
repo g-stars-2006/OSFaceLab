@@ -9,10 +9,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Process
 import android.os.RemoteException
 import android.os.Trace
@@ -33,9 +36,12 @@ import androidx.camera.view.transform.CoordinateTransform
 import androidx.camera.view.transform.ImageProxyTransformFactory
 import androidx.camera.view.transform.OutputTransform
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,8 +54,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -123,6 +131,25 @@ class MainActivity : ComponentActivity() {
         setUsingRotationDegrees(true)
     }
 
+    private val serviceHandler = Handler(Looper.getMainLooper())
+    private var serviceClientStarted = false
+    private var rebindAttempts = 0
+
+    private val retryServiceBinding = Runnable {
+        if (serviceClientStarted && remoteFaceService == null) {
+            if (rebindAttempts >= 3) {
+                releaseFaceServiceBinding()
+                serviceStatus.value = "重连超时，请退出后重新进入"
+                Log.w("FACE_BINDER", "AI 服务重连超时，已尝试 $rebindAttempts 次")
+            } else {
+                rebindAttempts++
+                releaseFaceServiceBinding()
+                Log.i("FACE_BINDER", "AI 服务主动重连 attempt=$rebindAttempts uiPid=${Process.myPid()}")
+                bindFaceService()
+            }
+        }
+    }
+
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -156,7 +183,10 @@ class MainActivity : ComponentActivity() {
     )
     private val faceServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            if (!serviceClientStarted || !faceServiceBound) return
             val service = IFaceInferenceService.Stub.asInterface(binder)
+            serviceHandler.removeCallbacks(retryServiceBinding)
+            rebindAttempts = 0
             remoteFaceService = service
             serviceStatus.value = "已连接，正在读取 PID"
 
@@ -181,9 +211,11 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            remoteFaceService = null
-            serviceStatus.value = "已断开"
-            Log.w("FACE_BINDER", "AI 服务连接断开")
+            handleFaceServiceDisconnect("AI 服务连接断开")
+        }
+
+        override fun onBindingDied(name: ComponentName) {
+            handleFaceServiceDisconnect("AI 服务绑定失效")
         }
     }
     private fun testRemoteScrfdFrame(
@@ -252,27 +284,57 @@ class MainActivity : ComponentActivity() {
             )
         }
     }
-    override fun onStart() {
-        super.onStart()
-        if (!useRemoteScrfd) return
-        faceServiceBound = bindService(
+    private fun bindFaceService() {
+        serviceStatus.value = if (rebindAttempts == 0) "正在连接" else "正在重连（$rebindAttempts/3）"
+        val bindingAccepted = bindService(
             Intent(this, FaceInferenceService::class.java),
             faceServiceConnection,
             Context.BIND_AUTO_CREATE
         )
-        if (!faceServiceBound) {
-            serviceStatus.value = "绑定失败"
-            Log.e("FACE_BINDER", "无法绑定 AI 服务，请检查 Manifest")
+        // 只要 bindService 正常返回，就在停止或重试时清理本次绑定请求。
+        faceServiceBound = true
+        if (!bindingAccepted) {
+            Log.w("FACE_BINDER", "无法绑定 AI 服务")
+        }
+        scheduleFaceServiceRetry(5_000L)
+    }
+
+    private fun scheduleFaceServiceRetry(delayMs: Long) {
+        serviceHandler.removeCallbacks(retryServiceBinding)
+        if (serviceClientStarted) {
+            serviceHandler.postDelayed(retryServiceBinding, delayMs)
         }
     }
 
-    override fun onStop() {
+    private fun handleFaceServiceDisconnect(reason: String) {
+        if (!serviceClientStarted || !faceServiceBound) return
         remoteFaceService = null
-        serviceStatus.value = "未连接"
+        serviceStatus.value = "已断开，等待重连"
+        Log.w("FACE_BINDER", "$reason uiPid=${Process.myPid()}")
+        scheduleFaceServiceRetry(3_000L)
+    }
+
+    private fun releaseFaceServiceBinding() {
+        remoteFaceService = null
         if (faceServiceBound) {
-            unbindService(faceServiceConnection)
             faceServiceBound = false
+            unbindService(faceServiceConnection)
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!useRemoteScrfd) return
+        serviceClientStarted = true
+        rebindAttempts = 0
+        bindFaceService()
+    }
+
+    override fun onStop() {
+        serviceClientStarted = false
+        serviceHandler.removeCallbacks(retryServiceBinding)
+        releaseFaceServiceBinding()
+        serviceStatus.value = "未连接"
         super.onStop()
     }
 
@@ -288,9 +350,10 @@ class MainActivity : ComponentActivity() {
             }
         }, "minifas-static-test").start()
 
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+            scaleType = if (landscape) PreviewView.ScaleType.FIT_CENTER else PreviewView.ScaleType.FILL_CENTER
             outlineProvider = ViewOutlineProvider.BOUNDS
             clipToOutline = true
         }
@@ -300,112 +363,54 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     bottomBar = {
-                        Surface {
-                            Button(
-                                onClick = { showSystemStatus.value = true },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .navigationBarsPadding()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Text("系统运行状态")
+                        if (!landscape) {
+                            Surface {
+                                Button(
+                                    onClick = { showSystemStatus.value = true },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text("系统运行状态")
+                                }
                             }
                         }
                     }
                 ) { innerPadding ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                            .padding(12.dp)
-                    ) {
-                        Text(status.value)
-                        Text("已分析帧数：${frameCount.value}")
-                        Text(recognitionText.value)
+                    val content = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .padding(12.dp)
 
-                        val live = liveResult.value
-                        Text(
-                            text = if (live == null) {
-                                "活体检测：等待单张人脸"
-                            } else {
-                                String.format(
-                                    Locale.US,
-                                    "活体类别 %d · 真人分数 %.3f · 推理 %.1f ms",
-                                    live.category,
-                                    live.liveScore,
-                                    live.inferenceMs
-                                )
-                            }
-                        )
-
-                        Row {
-                            Button(
-                                onClick = {
-                                    registerRequested.set(true)
-                                    recognitionText.value = "请正对前摄，正在采集注册特征"
+                    if (landscape) {
+                        Row(content, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(0.36f).fillMaxHeight()) {
+                                Button(
+                                    onClick = { showSystemStatus.value = !showSystemStatus.value },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (showSystemStatus.value) "收起系统状态" else "系统运行状态")
                                 }
-                            ) {
-                                Text("注册本人")
-                            }
-
-                            Button(
-                                onClick = {
-                                    if (useRemoteScrfd) {
-                                        deleteRemoteTemplate()
-                                    } else {
-                                        registerRequested.set(false)
-
-                                        frameExecutor.execute {
-                                            val message = try {
-                                                val activeRecognizer = recognizer
-                                                    ?: EdgeFaceRecognizer(applicationContext).also {
-                                                        recognizer = it
-                                                    }
-
-                                                activeRecognizer.deleteTemplate()
-                                                consecutiveLiveResults = 0
-                                                "模板已删除"
-                                            } catch (error: Exception) {
-                                                Log.e("OSFaceLab", "本地删除模板失败", error)
-                                                "删除模板失败，请查看 Logcat"
-                                            }
-
-                                            runOnUiThread {
-                                                if (!isDestroyed) {
-                                                    recognitionText.value = message
-                                                }
-                                            }
-                                        }
-                                    }
+                                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                                    if (showSystemStatus.value) SystemStatusDetails()
+                                    FaceControls()
                                 }
-                            ) {
-                                Text("删除模板")
                             }
+                            CameraPreview(Modifier.weight(0.64f).fillMaxHeight())
                         }
-
-                        inferenceMs.value?.let { elapsed ->
-                            val score = faces.value.firstOrNull()?.score
-                            val scoreText = score?.let {
-                                String.format(Locale.US, "%.3f", it)
-                            } ?: "—"
-                            val timeText = String.format(Locale.US, "%.1f", elapsed)
-                            Text("人脸：${faces.value.size}  最高置信度：$scoreText")
-                            Text("ONNX 推理：$timeText ms")
+                    } else {
+                        Column(content) {
+                            FaceControls()
+                            CameraPreview(Modifier.fillMaxWidth().weight(1f))
                         }
-
                         if (showSystemStatus.value) {
                             AlertDialog(
                                 onDismissRequest = { showSystemStatus.value = false },
                                 title = { Text("系统运行状态") },
                                 text = {
                                     Column(Modifier.verticalScroll(rememberScrollState())) {
-                                        Text("UI 进程 PID ${Process.myPid()} · ${Thread.currentThread().name}")
-                                        Text(
-                                            if (useRemoteScrfd) "AI 服务：${serviceStatus.value}"
-                                            else "单进程模式"
-                                        )
-                                        Text(frameStatus.value)
-                                        Text(ioStatus.value)
+                                        SystemStatusDetails()
                                     }
                                 },
                                 confirmButton = {
@@ -414,34 +419,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             )
-                        }
-
-                        Box(Modifier.fillMaxWidth().weight(1f)) {
-                            AndroidView(
-                                factory = { previewView },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Canvas(Modifier.matchParentSize()) {
-                                for (face in faces.value) {
-                                    val box = face.box
-                                    drawRect(
-                                        color = Color.Green,
-                                        topLeft = Offset(box.left, box.top),
-                                        size = Size(box.width(), box.height()),
-                                        style = Stroke(width = 2.dp.toPx())
-                                    )
-                                    for (index in face.points.indices step 2) {
-                                        drawCircle(
-                                            color = Color.Red,
-                                            radius = 3.dp.toPx(),
-                                            center = Offset(
-                                                face.points[index],
-                                                face.points[index + 1]
-                                            )
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -455,6 +432,122 @@ class MainActivity : ComponentActivity() {
             startCamera()
         } else {
             cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    @Composable
+    private fun FaceControls() {
+        Text(status.value)
+        Text("已分析帧数：${frameCount.value}")
+        Text(recognitionText.value)
+
+        val live = liveResult.value
+        Text(
+            text = if (live == null) {
+                "活体检测：等待单张人脸"
+            } else {
+                String.format(
+                    Locale.US,
+                    "活体类别 %d · 真人分数 %.3f · 推理 %.1f ms",
+                    live.category,
+                    live.liveScore,
+                    live.inferenceMs
+                )
+            }
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Button(
+                onClick = {
+                    registerRequested.set(true)
+                    recognitionText.value = "请正对前摄，正在采集注册特征"
+                }
+            ) {
+                Text("注册本人")
+            }
+
+            Button(
+                onClick = {
+                    if (useRemoteScrfd) {
+                        deleteRemoteTemplate()
+                    } else {
+                        registerRequested.set(false)
+
+                        frameExecutor.execute {
+                            val message = try {
+                                val activeRecognizer = recognizer
+                                    ?: EdgeFaceRecognizer(applicationContext).also {
+                                        recognizer = it
+                                    }
+
+                                activeRecognizer.deleteTemplate()
+                                consecutiveLiveResults = 0
+                                "模板已删除"
+                            } catch (error: Exception) {
+                                Log.e("OSFaceLab", "本地删除模板失败", error)
+                                "删除模板失败，请查看 Logcat"
+                            }
+
+                            runOnUiThread {
+                                if (!isDestroyed) {
+                                    recognitionText.value = message
+                                }
+                            }
+                        }
+                    }
+                }
+            ) {
+                Text("删除模板")
+            }
+        }
+
+        inferenceMs.value?.let { elapsed ->
+            val score = faces.value.firstOrNull()?.score
+            val scoreText = score?.let {
+                String.format(Locale.US, "%.3f", it)
+            } ?: "—"
+            val timeText = String.format(Locale.US, "%.1f", elapsed)
+            Text("人脸：${faces.value.size}  最高置信度：$scoreText")
+            Text("ONNX 推理：$timeText ms")
+        }
+    }
+
+    @Composable
+    private fun SystemStatusDetails() {
+        Text("UI 进程 PID ${Process.myPid()} · ${Thread.currentThread().name}")
+        Text(if (useRemoteScrfd) "AI 服务：${serviceStatus.value}" else "单进程模式")
+        Text(frameStatus.value)
+        Text(ioStatus.value)
+    }
+
+    @Composable
+    private fun CameraPreview(modifier: Modifier) {
+        Box(modifier.clipToBounds().background(Color.Black)) {
+            AndroidView(
+                factory = { previewView },
+                modifier = Modifier.fillMaxSize()
+            )
+            Canvas(Modifier.matchParentSize()) {
+                for (face in faces.value) {
+                    val box = face.box
+                    drawRect(
+                        color = Color.Green,
+                        topLeft = Offset(box.left, box.top),
+                        size = Size(box.width(), box.height()),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    for (index in face.points.indices step 2) {
+                        drawCircle(
+                            color = Color.Red,
+                            radius = 3.dp.toPx(),
+                            center = Offset(
+                                face.points[index],
+                                face.points[index + 1]
+                            )
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -479,10 +572,15 @@ class MainActivity : ComponentActivity() {
                     val viewPort = checkNotNull(previewView.viewPort) {
                         "相机预览尚未完成布局"
                     }
-                    val cameraPreview = Preview.Builder().build().apply {
-                        setSurfaceProvider(previewView.surfaceProvider)
-                    }
+                    val displayRotation = previewView.display?.rotation ?: android.view.Surface.ROTATION_0
+                    val cameraPreview = Preview.Builder()
+                        .setTargetRotation(displayRotation)
+                        .build()
+                        .apply {
+                            setSurfaceProvider(previewView.surfaceProvider)
+                        }
                     val analysis = ImageAnalysis.Builder()
+                        .setTargetRotation(displayRotation)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
